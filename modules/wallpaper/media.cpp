@@ -88,10 +88,10 @@ void ConfigureLowOverhead(mpv_handle* ctx) {
     SetOption(ctx, "cscale", "bilinear");
     SetOption(ctx, "interpolation", "no");
     SetOption(ctx, "dither", "no");
-    SetOption(ctx, "gpu-shader-cache-size", "0");
+    SetOption(ctx, "gpu-shader-cache", "no");
     SetOption(ctx, "demuxer-max-bytes", "8MiB");
     SetOption(ctx, "video-sync", "desync");
-    SetOption(ctx, "frame-drop", "vo");
+    SetOption(ctx, "framedrop", "vo");
     SetOption(ctx, "loop", "inf");
     SetOption(ctx, "panscan", "1.0");
     SetOption(ctx, "d3d11-output-format", "bgra8");
@@ -194,7 +194,7 @@ void LogPlayerInfo(mpv_handle* ctx) {
     }
 }
 
-void AutoConfigureGPU(mpv_handle* ctx, int screenW, int screenH, const std::string& gpuPreference) {
+void AutoConfigureGPU(mpv_handle* ctx, const std::string& gpuPreference) {
     std::string prefTrimmed = Trim(gpuPreference);
     std::string prefLower = ToLower(prefTrimmed);
     if (prefLower.empty()) {
@@ -298,13 +298,6 @@ void AutoConfigureGPU(mpv_handle* ctx, int screenW, int screenH, const std::stri
             SetOption(ctx, "correct-downscaling", "no");
             SetOption(ctx, "linear-downscaling", "no");
         }
-    }
-
-    if (screenW > 0 && screenH > 0) {
-        char vf[64];
-        snprintf(vf, sizeof(vf), "scale=%d:%d", screenW, screenH);
-        SetOption(ctx, "vf", vf);
-        LOG_INFO << "视频缩放至: " << screenW << "x" << screenH;
     }
 }
 

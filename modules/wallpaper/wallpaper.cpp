@@ -42,11 +42,7 @@ static bool CreateWallpaperRuntime(Context& ctx) {
     }
 
     media::ConfigureLowOverhead(ctx.mpv);
-
-    DEVMODE dm{};
-    dm.dmSize = sizeof(dm);
-    EnumDisplaySettings(nullptr, ENUM_CURRENT_SETTINGS, &dm);
-    media::AutoConfigureGPU(ctx.mpv, dm.dmPelsWidth, dm.dmPelsHeight, ctx.gpu_preference);
+    media::AutoConfigureGPU(ctx.mpv, ctx.gpu_preference);
 
     if (!media::SetOutputWindow(ctx.mpv, ctx.wallpaper_hwnd)) {
         DestroyWallpaperRuntime(ctx);

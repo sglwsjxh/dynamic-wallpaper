@@ -315,24 +315,110 @@ static void DrawAudioSpectrumLayer(Gdiplus::Graphics& graphics, const AudioSpect
 // Full-screen render with all layers via UpdateLayeredWindow
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Layer bounding box (virtual-screen coords) + reusable DIB
+// ---------------------------------------------------------------------------
+
+// 所有图层的实际渲染包围盒（虚拟屏坐标系），外扩余量防阴影/字形出界被裁
+static bool CalcLayerBounds(const Context& ctx, int screenW, int screenH, Gdiplus::RectF& out) {
+    constexpr float kBoundsPad = 16.0f;
+    bool first = true;
+
+    auto merge = [&](const Gdiplus::RectF& b) {
+        if (first) { out = b; first = false; return; }
+        float l = std::min(out.X, b.X);
+        float t = std::min(out.Y, b.Y);
+        float r = std::max(out.X + out.Width, b.X + b.Width);
+        float btm = std::max(out.Y + out.Height, b.Y + b.Height);
+        out = Gdiplus::RectF(l, t, r - l, btm - t);
+    };
+
+    for (const auto& item : ctx.layers) {
+        if (const auto* text = std::get_if<TextLayer>(&item)) {
+            merge(CalcAnchorRect(text->x_percent, text->y_percent, text->width_percent,
+                                 text->height_percent, text->anchor, screenW, screenH));
+        } else if (const auto* audio = std::get_if<AudioSpectrumLayer>(&item)) {
+            Gdiplus::RectF rect = CalcAnchorRect(audio->x_percent, audio->y_percent,
+                                                 audio->width_percent, audio->height_percent,
+                                                 audio->anchor, screenW, screenH);
+            int numBands = std::min(audio->style.bands, kAudioBands);
+            float barW = std::max(audio->style.radius * 2.0f, 3.0f);
+            float totalWidth = numBands * (barW + audio->style.gap) - audio->style.gap;
+            float barMaxH = std::max(audio->style.max_height, audio->style.min_height);
+            float startX = rect.X;
+            switch (audio->anchor) {
+            case TextAnchor::TopCenter:
+            case TextAnchor::BottomCenter:
+            case TextAnchor::Center:
+                startX += (rect.Width - totalWidth) / 2.0f;
+                break;
+            default:
+                break;
+            }
+            float baseline = rect.Y + rect.Height;
+            merge(Gdiplus::RectF(startX, baseline - barMaxH, totalWidth, barMaxH));
+        }
+    }
+
+    if (first) return false;
+    out.X -= kBoundsPad;
+    out.Y -= kBoundsPad;
+    out.Width += kBoundsPad * 2.0f;
+    out.Height += kBoundsPad * 2.0f;
+    return out.Width > 0 && out.Height > 0;
+}
+
+// 按需重建复用 DIB：尺寸不变直接复用，尺寸变了才销毁重建
+static bool EnsureDib(Context& ctx, HDC hdc, int w, int h) {
+    if (ctx.dib && ctx.dib_w == w && ctx.dib_h == h) return true;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hbm) return false;
+
+    if (ctx.dib) DeleteObject(ctx.dib);
+    ctx.dib = hbm;
+    ctx.dib_bits = bits;
+    ctx.dib_w = w;
+    ctx.dib_h = h;
+    return true;
+}
+
 static void RenderAndUpdate(Context& ctx) {
     if (!ctx.hwnd || !IsWindow(ctx.hwnd)) return;
 
-    // Virtual screen coordinates (handles multi-monitor)
     int screenX = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int screenY = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int screenW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int screenH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
     if (screenW <= 0 || screenH <= 0) {
-        screenX = 0;
-        screenY = 0;
         screenW = GetSystemMetrics(SM_CXSCREEN);
         screenH = GetSystemMetrics(SM_CYSCREEN);
     }
+    if (screenW <= 0 || screenH <= 0) return;
+
+    Gdiplus::RectF bounds;
+    if (!CalcLayerBounds(ctx, screenW, screenH, bounds)) return;
+
+    int bw = static_cast<int>(ceilf(bounds.Width));
+    int bh = static_cast<int>(ceilf(bounds.Height));
+    if (bw <= 0 || bh <= 0) return;
 
     HDC hdcScreen = GetDC(nullptr);
     if (!hdcScreen) return;
+
+    if (!EnsureDib(ctx, hdcScreen, bw, bh)) {
+        ReleaseDC(nullptr, hdcScreen);
+        return;
+    }
 
     HDC hdcMem = CreateCompatibleDC(hdcScreen);
     if (!hdcMem) {
@@ -340,28 +426,14 @@ static void RenderAndUpdate(Context& ctx) {
         return;
     }
 
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth       = screenW;
-    bmi.bmiHeader.biHeight      = -screenH;
-    bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+    HGDIOBJ hOld = SelectObject(hdcMem, ctx.dib);
+    // ULW 的 alpha 语义要求每帧干净起点，否则上一帧内容残影
+    ZeroMemory(ctx.dib_bits, static_cast<size_t>(bw) * bh * 4);
 
-    void* pBits = nullptr;
-    HBITMAP hbm = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
-    if (!hbm) {
-        DeleteDC(hdcMem);
-        ReleaseDC(nullptr, hdcScreen);
-        return;
-    }
-
-    HGDIOBJ hOld = SelectObject(hdcMem, hbm);
-
-    // GDI+ multi-layer render
     {
         Gdiplus::Graphics graphics(hdcMem);
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        graphics.TranslateTransform(-bounds.X, -bounds.Y);
 
         for (const auto& item : ctx.layers) {
             if (auto* text = std::get_if<TextLayer>(&item))
@@ -371,10 +443,9 @@ static void RenderAndUpdate(Context& ctx) {
         }
     }
 
-    // Update layered window (full virtual screen)
-    SIZE szWindow = { screenW, screenH };
+    SIZE szWindow = { bw, bh };
     POINT ptSrc   = { 0, 0 };
-    POINT ptPos   = { screenX, screenY };
+    POINT ptPos   = { screenX + static_cast<int>(bounds.X), screenY + static_cast<int>(bounds.Y) };
     BLENDFUNCTION blend = {};
     blend.BlendOp             = AC_SRC_OVER;
     blend.SourceConstantAlpha = 255;
@@ -385,7 +456,6 @@ static void RenderAndUpdate(Context& ctx) {
         LOG_ERR << "Overlay: UpdateLayeredWindow 失败, err=" << GetLastError();
 
     SelectObject(hdcMem, hOld);
-    DeleteObject(hbm);
     DeleteDC(hdcMem);
     ReleaseDC(nullptr, hdcScreen);
 }
@@ -615,6 +685,14 @@ void Shutdown(Context& ctx) {
         DestroyWindow(ctx.hwnd);
         ctx.hwnd = nullptr;
     }
+
+    if (ctx.dib) {
+        DeleteObject(ctx.dib);
+        ctx.dib = nullptr;
+    }
+    ctx.dib_bits = nullptr;
+    ctx.dib_w = 0;
+    ctx.dib_h = 0;
 
     if (ctx.gdiplus_token) {
         Gdiplus::GdiplusShutdown(ctx.gdiplus_token);

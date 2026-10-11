@@ -25,6 +25,10 @@ struct Context {
     bool has_audio_spectrum = false;
     std::array<float, kAudioBands> audio_bands{};
     bool audio_bands_updated = false;
+    HBITMAP dib = nullptr;          // 复用的图层 DIB（尺寸 = 图层包围盒）
+    void* dib_bits = nullptr;
+    int dib_w = 0;
+    int dib_h = 0;
 };
 
 bool Init(Context& ctx, const Config& cfg, HINSTANCE hInstance);
